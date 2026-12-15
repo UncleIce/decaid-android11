@@ -110,6 +110,27 @@ P_FAIL=0
 TOUCHED=()
 
 # -----------------------------------------------------------------------------
+# 工具函数：判断文件中是否存在某个代码块
+#
+# 为什么要单独用 python 判：grep -F 对多行模式是按行分别匹配的，
+# 只要每一行都出现过就算命中，哪怕它们并不相邻、顺序也不对。
+# 这会让 DRY RUN 报「可应用」而实际 replace 找不到 —— 补丁静默失效。
+# 这里和 apply_patch 的替换逻辑共用同一套判定，结果必然一致。
+# -----------------------------------------------------------------------------
+# $1 文件  $2 代码块
+contains_block() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+path, block = sys.argv[1], sys.argv[2]
+try:
+    with open(path, encoding='utf-8') as fh:
+        sys.exit(0 if block in fh.read() else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+# -----------------------------------------------------------------------------
 # 工具函数：精确替换，定位失败即记为失败（不中断，最后统一报错）
 # -----------------------------------------------------------------------------
 # $1 文件  $2 旧串  $3 新串  $4 补丁名  $5 幂等标记（补丁后才会出现的唯一串）
@@ -131,7 +152,7 @@ apply_patch() {
     return 0
   fi
 
-  if ! grep -qF "$old" "$file"; then
+  if ! contains_block "$file" "$old"; then
     fail "$name：定位失败，源码结构已变"
     echo "      文件: $file" >&2
     echo "      期望找到:" >&2
@@ -167,6 +188,79 @@ PY
   info "$name：已应用"
   P_OK=$((P_OK + 1))
   TOUCHED+=("$file")
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# 同 apply_patch，但接受多个"旧串"候选，命中任一即可。
+#
+# 用途：上游在不同版本里改过同一行的写法，而补丁要同时支持它们。
+# 参数：$1 文件  $2 新串  $3 补丁名  $4 幂等标记  $5 排查提示 后接若干旧串候选
+# -----------------------------------------------------------------------------
+apply_patch_any() {
+  local file="$1" new="$2" name="$3" marker="$4" hint="${5:-}"
+  shift 5
+
+  if [ -f "$file" ] && grep -qF "$marker" "$file" 2>/dev/null; then
+    warn "$name：已应用，跳过"
+    P_OK=$((P_OK + 1))
+    return 0
+  fi
+
+  local old
+  for old in "$@"; do
+    if [ -f "$file" ] && contains_block "$file" "$old"; then
+      apply_patch "$file" "$old" "$new" "$name" "$marker" "$hint"
+      return $?
+    fi
+  done
+
+  fail "$name：定位失败，源码结构已变"
+  echo "      文件: $file" >&2
+  echo "      尝试过的写法:" >&2
+  local alt
+  for alt in "$@"; do
+    echo "$alt" | sed 's/^/        | /' >&2
+  done
+  [ -n "$hint" ] && echo "      排查: $hint" >&2
+  P_FAIL=$((P_FAIL + 1))
+  return 1
+}
+
+# -----------------------------------------------------------------------------
+# 同 apply_patch_any，但「目标代码块已不存在」视为正常跳过，不计失败。
+#
+# 用途：上游把某段代码挪走或删掉后，旧补丁的落点自然消失。那不是补丁坏了，
+# 而是补丁不再需要。若仍记失败，会让整条流水线红灯，掩盖真正的失效。
+#
+# 参数：$1 文件  $2 新串  $3 补丁名  $4 幂等标记 后接若干旧串候选
+# -----------------------------------------------------------------------------
+apply_patch_optional() {
+  local file="$1" new="$2" name="$3" marker="$4"
+  shift 4
+
+  if [ ! -f "$file" ]; then
+    info "$name：文件不存在，跳过"
+    P_OK=$((P_OK + 1))
+    return 0
+  fi
+
+  if grep -qF "$marker" "$file" 2>/dev/null; then
+    warn "$name：已应用，跳过"
+    P_OK=$((P_OK + 1))
+    return 0
+  fi
+
+  local old
+  for old in "$@"; do
+    if contains_block "$file" "$old"; then
+      apply_patch "$file" "$old" "$new" "$name" "$marker"
+      return $?
+    fi
+  done
+
+  info "$name：上游已无此代码块，跳过"
+  P_OK=$((P_OK + 1))
   return 0
 }
 
@@ -231,17 +325,22 @@ apply_patch \
 # -----------------------------------------------------------------------------
 # 补丁 3 —— 忽略降级标志，正常打开皮肤（核心）
 # -----------------------------------------------------------------------------
-# 原逻辑: _degradedAndroid 为真就 return，不调 openStartupSkin()，
-#         界面停在 browser hero card（「去浏览器打开」）。
-# 补丁后: 短路 _degradedAndroid，正常打开皮肤。
+# 原逻辑: 平台不支持 / Android 降级 / 跳过设备设置，任一为真就 return，
+#         不调 openStartupSkin()，界面停在 browser hero card（「去浏览器打开」）。
+# 补丁后: 只短路 _degradedAndroid，其余条件（含 v0.9.5 新增的
+#         _deviceSetupSkipped）保持原样——跳过设备设置是用户主动选择，
+#         不属于本补丁要绕过的问题。
+#
+# v0.9.4 起上游在该条件里追加了 _deviceSetupSkipped，故兼容三种写法。
 # -----------------------------------------------------------------------------
-apply_patch \
+apply_patch_any \
   "lib/src/app.dart" \
-  "    if (!supportedPlatforms || _degradedAndroid) {" \
-  "    if (!supportedPlatforms || (false && _degradedAndroid)) {" \
+  "    if (!supportedPlatforms || (false && _degradedAndroid) || _deviceSetupSkipped) {" \
   "补丁3 强制打开皮肤" \
   "false && _degradedAndroid" \
-  "grep -n 'supportedPlatforms || ' lib/src/app.dart" || true
+  "grep -n 'supportedPlatforms || ' lib/src/app.dart" \
+  "    if (!supportedPlatforms || _degradedAndroid || _deviceSetupSkipped) {" \
+  "    if (!supportedPlatforms || _degradedAndroid) {" || true
 
 # =============================================================================
 # 第 2 部分：OTA 补丁（仅 --with-ota）
@@ -252,26 +351,35 @@ if [ "$WITH_OTA" = "1" ]; then
   # ---------------------------------------------------------------------------
   # 补丁 4 —— OTA 数据源（update_check_service.dart）
   # ---------------------------------------------------------------------------
-  # 原: AndroidUpdater(owner: 'tadelv', repo: 'reaprime', rateLimit: ...,)
+  # 原: AndroidUpdater(owner: ..., repo: ..., rateLimit: ...,)
   # 改: 指向本 fork
+  #
+  # 上游改名史：
+  #   v0.9.3 及更早 -> owner: 'tadelv',     repo: 'reaprime'
+  #   v0.9.4 起     -> owner: 'decentespresso', repo: 'decaid'
+  # 两者都要能匹配，否则上游一改名补丁就静默失效。
   #
   # 注: credentials 参数在上游部分版本存在、部分不存在，
   #     故只匹配到 repo 行为止，兼容两种写法。
   # ---------------------------------------------------------------------------
-  apply_patch \
+  apply_patch_any \
     "lib/src/services/update_check_service.dart" \
     "           AndroidUpdater(
-             owner: 'tadelv',
-             repo: 'reaprime'," \
-    "           AndroidUpdater(
              // === PATCHED (android11 OTA) ===
-             // 原值 tadelv/reaprime（旧名，GitHub 重定向到 decentespresso/decaid）。
-             // 改为本 fork，避免下载到签名不兼容的官方包。
+             // 上游默认指向官方仓库，其 APK 签名与本 fork 不兼容
+             // （官方 f4ae824f vs 本项目 953a1ad5），装上去无法覆盖升级。
+             // 改为本 fork，让 App 内更新拿到签名一致的包。
              owner: '$GITHUB_OWNER',
              repo: '$GITHUB_REPO'," \
     "补丁4 OTA数据源(service)" \
     "owner: '$GITHUB_OWNER'," \
-    "grep -n \"owner: '\" lib/src/services/update_check_service.dart" || true
+    "grep -n \"owner: '\" lib/src/services/update_check_service.dart" \
+    "           AndroidUpdater(
+             owner: 'decentespresso',
+             repo: 'decaid'," \
+    "           AndroidUpdater(
+             owner: 'tadelv',
+             repo: 'reaprime'," || true
 
   # ---------------------------------------------------------------------------
   # 补丁 5 —— OTA 数据源（app.dart）
@@ -279,24 +387,34 @@ if [ "$WITH_OTA" = "1" ]; then
   # 实际代码是单行写法：
   #   final updater = AndroidUpdater(owner: 'tadelv', repo: 'reaprime');
   # ---------------------------------------------------------------------------
-  apply_patch \
+  # ---------------------------------------------------------------------------
+  # 补丁 5 —— OTA 数据源（app.dart）
+  # ---------------------------------------------------------------------------
+  # 上游 v0.9.4 起把 AndroidUpdater 的实例化从 app.dart 移到了
+  # update_check_service.dart（补丁 4 已覆盖那里），app.dart 里不再出现。
+  # 因此这里改为「有就改，没有就跳过」，不再视为失败。
+  # ---------------------------------------------------------------------------
+  apply_patch_optional \
     "lib/src/app.dart" \
-    "AndroidUpdater(owner: 'tadelv', repo: 'reaprime');" \
     "AndroidUpdater(owner: '$GITHUB_OWNER', repo: '$GITHUB_REPO');" \
     "补丁5 OTA数据源(app)" \
     "AndroidUpdater(owner: '$GITHUB_OWNER', repo: '$GITHUB_REPO')" \
-    "grep -n 'AndroidUpdater(' lib/src/app.dart" || true
+    "AndroidUpdater(owner: 'tadelv', repo: 'reaprime');" \
+    "AndroidUpdater(owner: 'decentespresso', repo: 'decaid');" || true
 
   # ---------------------------------------------------------------------------
   # 补丁 6 —— OTA 数据源（settings_view.dart）
   # ---------------------------------------------------------------------------
-  apply_patch \
+  # 同上：v0.9.4 起 settings_view.dart 只声明 `required AndroidUpdater updater`
+  # 作为参数，不再构造实例，无需改。
+  # ---------------------------------------------------------------------------
+  apply_patch_optional \
     "lib/src/settings/settings_view.dart" \
-    "AndroidUpdater(owner: 'tadelv', repo: 'reaprime');" \
     "AndroidUpdater(owner: '$GITHUB_OWNER', repo: '$GITHUB_REPO');" \
     "补丁6 OTA数据源(settings)" \
     "AndroidUpdater(owner: '$GITHUB_OWNER', repo: '$GITHUB_REPO')" \
-    "grep -n 'AndroidUpdater(' lib/src/settings/settings_view.dart" || true
+    "AndroidUpdater(owner: 'tadelv', repo: 'reaprime');" \
+    "AndroidUpdater(owner: 'decentespresso', repo: 'decaid');" || true
 
   # ---------------------------------------------------------------------------
   # 补丁 7a —— UpdateInfo 增加 buildNumber 字段
@@ -501,6 +619,15 @@ check() {
   fi
 }
 
+# 与 apply_patch_optional 对应：目标已不存在也算合格
+check_optional() {
+  if [ ! -f "$1" ] || grep -qF "$2" "$1" 2>/dev/null; then
+    info "$3 ✓"
+  else
+    info "$3 — 上游已无对应代码，跳过"
+  fi
+}
+
 check "lib/src/services/webview_compatibility_checker.dart" \
       "Compatibility check BYPASSED" "补丁1"
 check "lib/src/app.dart" "degraded mode DISABLED"   "补丁2"
@@ -509,9 +636,9 @@ check "lib/src/app.dart" "false && _degradedAndroid" "补丁3"
 if [ "$WITH_OTA" = "1" ]; then
   check "lib/src/services/update_check_service.dart" \
         "owner: '$GITHUB_OWNER'," "补丁4"
-  check "lib/src/app.dart" \
+  check_optional "lib/src/app.dart" \
         "AndroidUpdater(owner: '$GITHUB_OWNER', repo: '$GITHUB_REPO')" "补丁5"
-  check "lib/src/settings/settings_view.dart" \
+  check_optional "lib/src/settings/settings_view.dart" \
         "AndroidUpdater(owner: '$GITHUB_OWNER', repo: '$GITHUB_REPO')" "补丁6"
   check "lib/src/services/android_updater.dart" "final int buildNumber;"          "补丁7a"
   check "lib/src/services/android_updater.dart" "buildNumber = int.tryParse"      "补丁7b"
