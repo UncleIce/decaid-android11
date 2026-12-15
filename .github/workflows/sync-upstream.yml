@@ -111,20 +111,39 @@ jobs:
 
           OUR_TAG="android11-$LATEST"
 
-          # 本仓库是否已发布过这个版本
-          ALREADY=0
+          # 判断「已发布」必须同时看 tag 和 Release。
+          #
+          # 只看 tag 会卡死：tag 建立不需要编译成功。一旦推了 tag 但构建
+          # 没跑起来（例如 dispatch 权限不足被静默拒绝），tag 就永远留着，
+          # 之后每次同步都判「已发布过」直接跳过，那个版本再也补不出来。
+          # v0.9.5 就是这样：02:25 建了 tag 但没出 APK，02:39 再跑直接跳过。
+          TAG_EXISTS=0
           if git rev-parse -q --verify "refs/tags/$OUR_TAG" >/dev/null 2>&1; then
-            ALREADY=1
+            TAG_EXISTS=1
+          fi
+
+          RELEASE_EXISTS=0
+          if gh release view "$OUR_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            RELEASE_EXISTS=1
           fi
 
           echo "上游版本: $LATEST"
           echo "本仓库标签: $OUR_TAG"
-          if [ "$ALREADY" = "1" ]; then
-            echo "状态: 已发布过（$OUR_TAG 存在），跳过"
+          echo "tag 存在: $TAG_EXISTS / Release 存在: $RELEASE_EXISTS"
+
+          if [ "$TAG_EXISTS" = "1" ] && [ "$RELEASE_EXISTS" = "1" ]; then
+            echo "状态: 已发布过（tag 与 Release 都在），跳过"
             echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$TAG_EXISTS" = "1" ]; then
+            # tag 在但没 Release —— 之前的构建没跑成，补发
+            echo "状态: tag 已存在但缺少 Release，需要重新构建"
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "状态: 尚未发布，需要构建"
             echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
           fi
 
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
@@ -137,7 +156,9 @@ jobs:
       # 所以这里用 merge-tree 把上游内容叠到 android11 的配置上。
       # -----------------------------------------------------------------------
       - name: 验证补丁可应用
-        if: steps.check.outputs.new == 'true'
+        if: |
+          steps.check.outputs.new == 'true' &&
+          steps.check.outputs.tag_exists != 'true'
         id: verify
         run: |
           LATEST="${{ steps.check.outputs.latest }}"
@@ -163,9 +184,15 @@ jobs:
 
       # -----------------------------------------------------------------------
       # 应用补丁并提交到 android11 分支
+      #
+      # tag 已存在时跳过：那次适配的结果就在该 tag 上，重打一遍既无意义，
+      # 还可能因为上游工作区已变化而把补丁打到不同的基线上。
       # -----------------------------------------------------------------------
       - name: 应用补丁并提交
-        if: steps.check.outputs.new == 'true' && steps.verify.outputs.ok == 'true'
+        if: |
+          steps.check.outputs.new == 'true' &&
+          steps.verify.outputs.ok == 'true' &&
+          steps.check.outputs.tag_exists != 'true'
         run: |
           LATEST="${{ steps.check.outputs.latest }}"
 
@@ -196,27 +223,38 @@ jobs:
       # -----------------------------------------------------------------------
       - name: 触发构建
         if: |
+          inputs.dry_run != true &&
           steps.check.outputs.new == 'true' &&
-          steps.verify.outputs.ok == 'true' &&
-          inputs.dry_run != true
+          (
+            steps.check.outputs.tag_exists == 'true' ||
+            steps.verify.outputs.ok == 'true'
+          )
         run: |
           LATEST="${{ steps.check.outputs.latest }}"
           OUR_TAG="${{ steps.check.outputs.our_tag }}"
+          TAG_EXISTS="${{ steps.check.outputs.tag_exists }}"
 
-          # 删除本地同名 tag（若有）
-          git tag -d "$OUR_TAG" 2>/dev/null || true
+          if [ "$TAG_EXISTS" = "true" ]; then
+            # tag 已经指向那次适配的提交，只需补发构建，不要重建 tag：
+            # 重建会移动已有的 tag，让已发布的版本指向不同代码。
+            echo "tag $OUR_TAG 已存在，跳过重建，直接补发构建"
+            git checkout android11
+          else
+            # 删除本地同名 tag（若有）
+            git tag -d "$OUR_TAG" 2>/dev/null || true
 
-          # 删除远端同名 tag（若有，用于重跑）
-          if git ls-remote --tags origin "refs/tags/$OUR_TAG" 2>/dev/null | grep -q .; then
-            git push origin ":refs/tags/$OUR_TAG" || true
+            # 删除远端同名 tag（若有，用于重跑）
+            if git ls-remote --tags origin "refs/tags/$OUR_TAG" 2>/dev/null | grep -q .; then
+              git push origin ":refs/tags/$OUR_TAG" || true
+            fi
+
+            # 在 android11 分支的补丁提交上打 tag
+            git checkout android11
+            git tag -a "$OUR_TAG" -m "Android 11 适配版 ${LATEST}（基于上游 ${LATEST}）"
+            git push origin "$OUR_TAG"
+
+            echo "✓ 已推送 tag $OUR_TAG"
           fi
-
-          # 在 android11 分支的补丁提交上打 tag
-          git checkout android11
-          git tag -a "$OUR_TAG" -m "Android 11 适配版 ${LATEST}（基于上游 ${LATEST}）"
-          git push origin "$OUR_TAG"
-
-          echo "✓ 已推送 tag $OUR_TAG"
 
           # -------------------------------------------------------------------
           # 显式触发构建。
@@ -226,10 +264,10 @@ jobs:
           # 手动推的 tag 会触发，机器人推的不会 —— v0.9.2 是人工推的所以成功，
           # v0.9.3 是这里推的所以静默无反应。
           #
-          # 因此用 workflow_dispatch 直接调用。注意 dispatch 运行里
-          # github.ref 是 refs/heads/android11，不是 tag，所以 release job
-          # 的 `if: startsWith(github.ref, 'refs/tags/')` 会让它跳过发布 ——
-          # 这正是我们要的：先编译验证，tag 已存在，产物可从 Artifacts 取。
+          # dispatch 运行的 github.ref 是 refs/heads/android11 而非 tag，
+          # 所以 android11-release.yml 的 release job 专门放行了 dispatch：
+          # 它从 inputs.tag 解析真实 tag 并发布。
+          # 需要 actions: write 权限，否则返回 403。
           # -------------------------------------------------------------------
           echo "触发 Android 11 Build & Release（dispatch，tag=$LATEST）"
 
@@ -267,7 +305,10 @@ jobs:
       # 失败会亮红叉、发通知，人点进来就能看到下面的适配指引。
       # -----------------------------------------------------------------------
       - name: 补丁失效告警
-        if: steps.check.outputs.new == 'true' && steps.verify.outputs.ok != 'true'
+        if: |
+          steps.check.outputs.new == 'true' &&
+          steps.check.outputs.tag_exists != 'true' &&
+          steps.verify.outputs.ok != 'true'
         run: |
           LATEST="${{ steps.check.outputs.latest }}"
           {
