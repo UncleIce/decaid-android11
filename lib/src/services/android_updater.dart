@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 import 'package:path_provider/path_provider.dart';
@@ -11,6 +12,7 @@ import 'package:reaprime/src/services/apk_install_coordinator.dart';
 import 'package:reaprime/src/services/github_credentials.dart';
 import 'package:reaprime/src/services/github_rate_limit.dart';
 import 'package:reaprime/src/services/github_request.dart';
+import 'package:reaprime/src/services/release_request.dart';
 import 'package:reaprime/src/util/remote_error.dart';
 
 export 'apk_install_coordinator.dart'
@@ -162,30 +164,39 @@ class AndroidUpdater {
     Function(double progress)? onProgress,
     Directory? cacheDir,
   }) async {
+    var received = 0;
+    int? declared;
     try {
       _log.info('Downloading update from ${updateInfo.downloadUrl}');
 
-      final request = http.Request('GET', Uri.parse(updateInfo.downloadUrl));
-      final response = await _httpClient.send(request);
+      final response = await releaseStreamRequest(
+        _httpClient,
+        Uri.parse(updateInfo.downloadUrl),
+      );
 
       if (response.statusCode != 200) {
+        await response.stream.drain<void>();
         throw remoteHttpError(response.statusCode);
       }
 
       final total = response.contentLength;
+      declared = total;
       final dir = cacheDir ?? await getTemporaryDirectory();
       final apkPath = '${dir.path}/update_${updateInfo.version}.apk';
       final partialFile = File('$apkPath.${const Uuid().v4()}.part');
 
       try {
         final output = await partialFile.open(mode: FileMode.write);
+        final digestSink = _DigestSink();
+        final digestInput = sha256.startChunkedConversion(digestSink);
+        String? digest;
         try {
-          var received = 0;
           await for (final chunk in response.stream) {
             if (total != null && received + chunk.length > total) {
               throw const HttpException('APK download exceeds Content-Length');
             }
             await output.writeFrom(chunk);
+            digestInput.add(chunk);
             received += chunk.length;
             if (onProgress != null && total != null && total > 0) {
               onProgress(received / total);
@@ -194,19 +205,28 @@ class AndroidUpdater {
           if (total != null && received != total) {
             throw const HttpException('Incomplete APK download');
           }
+          digestInput.close();
+          digest = digestSink.value.toString();
+          await output.flush();
         } finally {
           await output.close();
         }
         await partialFile.rename(apkPath);
+        _log.info(
+          'Downloaded update: bytes=$received '
+          'declaredBytes=${total ?? 'unknown'} sha256=$digest',
+        );
       } finally {
         if (await partialFile.exists()) {
           await partialFile.delete();
         }
       }
-
-      _log.info('Downloaded update to $apkPath');
       return apkPath;
     } catch (e, stackTrace) {
+      _log.warning(
+        'APK download failed: receivedBytes=$received '
+        'declaredBytes=${declared ?? 'unknown'}',
+      );
       _log.severe('Error downloading update', e, stackTrace);
       rethrow;
     }
@@ -275,4 +295,16 @@ class AndroidUpdater {
     cancelInstall();
     _httpClient.close();
   }
+}
+
+class _DigestSink implements Sink<Digest> {
+  Digest? value;
+
+  @override
+  void add(Digest event) {
+    value = event;
+  }
+
+  @override
+  void close() {}
 }

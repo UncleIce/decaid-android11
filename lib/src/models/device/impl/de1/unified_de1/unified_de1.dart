@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
 import 'package:reaprime/src/controllers/connection/connection_timings.dart';
@@ -26,12 +27,16 @@ import 'package:reaprime/src/models/firmware_wake_window.dart';
 import 'package:reaprime/src/models/device/scale_calibration.dart';
 import 'package:reaprime/src/models/device/machine.dart';
 import 'package:reaprime/src/models/device/led_strip.dart';
+import 'package:reaprime/src/models/device/managed_firmware_upload.dart';
 import 'package:reaprime/src/models/device/scale.dart';
 import 'package:reaprime/src/models/device/ble_service_identifier.dart';
 import 'package:reaprime/src/models/device/transport/data_transport.dart';
 import 'package:reaprime/src/models/device/transport/logical_endpoint.dart';
 import 'package:reaprime/src/models/errors.dart';
+import 'package:reaprime/src/services/firmware/de1_firmware_header.dart';
+import 'package:reaprime/src/services/firmware/firmware_managed_apply.dart';
 import 'package:rxdart/rxdart.dart';
+import 'package:uuid/uuid.dart';
 
 part 'firmware_mmr_gate.dart';
 part 'unified_de1.mmr.dart';
@@ -46,6 +51,8 @@ part 'scale_calibration_capability.dart';
 part 'cup_warmer_capability.dart';
 part 'wake_schedule_capability.dart';
 
+enum _ProfileUploadPolicy { standard, maintenance }
+
 final class _FirmwareCancellationToken {
   final Completer<void> _cancelled = Completer<void>();
 
@@ -57,7 +64,11 @@ final class _FirmwareCancellationToken {
   }
 }
 
-class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
+class UnifiedDe1
+    implements
+        De1Interface,
+        CanonicalDeviceIdentity,
+        ManagedFirmwareUploadCapability {
   static final BleServiceIdentifier advertisingIdentifier =
       BleServiceIdentifier.short('ffff');
   late final UnifiedDe1Transport _transport;
@@ -82,6 +93,8 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
     _transport = UnifiedDe1Transport(
       transport: transport,
       onNotification: notifyFrom,
+      onSessionRecoveryStarted: _onTransportRecoveryStarted,
+      onSessionRecovered: _onTransportRecovered,
     );
   }
 
@@ -265,16 +278,145 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
 
   @override
   Future<double> getFlowEstimation() async {
+    final generation = _transport.connectionGeneration;
     final epoch = _flowEstimationEpoch;
-    final value = await _readMMRScaled(MMRItem.calFlowEst);
-    if (epoch == _flowEstimationEpoch) {
-      _cachedFlowEstimation = value;
+    final double value;
+    try {
+      value = await _readMMRScaled(MMRItem.calFlowEst);
+    } catch (_) {
+      if (_flowEstimationSessionUnchanged(generation, epoch)) {
+        _cachedFlowEstimation = null;
+        _cachedFlowEstimationGeneration = generation;
+      }
+      rethrow;
+    }
+    if (_flowEstimationSessionUnchanged(generation, epoch)) {
+      _rememberFlowEstimation(value, generation);
     }
     return value;
   }
 
   @override
-  double? get cachedFlowEstimation => _cachedFlowEstimation;
+  double? get cachedFlowEstimation {
+    if (_cachedFlowEstimationGeneration != _transport.connectionGeneration) {
+      return null;
+    }
+    return _cachedFlowEstimation;
+  }
+
+  bool _flowEstimationSessionUnchanged(int generation, int epoch) =>
+      generation == _transport.connectionGeneration &&
+      epoch == _flowEstimationEpoch;
+
+  void _rememberFlowEstimation(double value, int generation) {
+    _cachedFlowEstimation = value;
+    _cachedFlowEstimationGeneration = generation;
+  }
+
+  void _forgetFlowEstimation() {
+    ++_flowEstimationEpoch;
+    _cachedFlowEstimation = null;
+    _cachedFlowEstimationGeneration = -1;
+    _recoveryStartOwner = null;
+    _recoveredGeneration = -1;
+  }
+
+  Future<void> _refreshFlowEstimation() async {
+    try {
+      await getFlowEstimation();
+    } catch (e) {
+      _log.warning('Could not read flow calibration: $e');
+    }
+  }
+
+  bool _automaticObservationLive(Object? owner, int generation) =>
+      _sessionActive &&
+      identical(_sessionOwner, owner) &&
+      generation >= 0 &&
+      generation == _transport.connectionGeneration;
+
+  Future<bool> _observeFlowEstimationAutomatically() async {
+    if (!_sessionActive) return false;
+    final owner = _sessionOwner;
+    final generation = _recoveredGeneration;
+    try {
+      return await _firmwareMmrGate.runMmr(() async {
+        if (!_automaticObservationLive(owner, generation)) return false;
+        final List<int> response;
+        try {
+          response = await _mmrReadRawPermitted(
+            MMRItem.calFlowEst.address,
+            label: MMRItem.calFlowEst.name,
+          );
+        } catch (_) {
+          if (_automaticObservationLive(owner, generation)) {
+            _cachedFlowEstimation = null;
+            _cachedFlowEstimationGeneration = generation;
+          }
+          rethrow;
+        }
+        if (!_automaticObservationLive(owner, generation)) return false;
+        _rememberFlowEstimation(
+          _unpackMMRInt(response).toDouble() * MMRItem.calFlowEst.readScale,
+          generation,
+        );
+        return true;
+      });
+    } catch (e) {
+      _log.warning('Could not read flow calibration automatically: $e');
+      return false;
+    }
+  }
+
+  static const _maxRecoveryRefreshAttempts = 2;
+
+  bool _recoveryRefreshRunning = false;
+  bool _recoveryRefreshQueued = false;
+
+  void _onTransportRecoveryStarted(int token) {
+    if (!_sessionActive) return;
+    _recoveryToken = token;
+    _recoveryStartOwner = _sessionOwner;
+    _recoveredGeneration = -1;
+  }
+
+  void _onTransportRecovered(int token) {
+    if (token != _recoveryToken) return;
+    if (!_sessionActive || !identical(_sessionOwner, _recoveryStartOwner)) {
+      return;
+    }
+    _recoveredGeneration = _transport.connectionGeneration;
+    ++_recoverySequence;
+    if (_recoveryRefreshRunning) {
+      _recoveryRefreshQueued = true;
+      return;
+    }
+    unawaited(_runRecoveryRefresh());
+  }
+
+  Future<void> _runRecoveryRefresh() async {
+    _recoveryRefreshRunning = true;
+    var owner = _sessionOwner;
+    var attempt = 0;
+    try {
+      while (true) {
+        _recoveryRefreshQueued = false;
+        ++attempt;
+        final observed = await _observeFlowEstimationAutomatically();
+        if (observed) return;
+        if (!_recoveryRefreshQueued) return;
+        if (!identical(_sessionOwner, owner)) {
+          owner = _sessionOwner;
+          attempt = 0;
+          continue;
+        }
+        if (attempt >= _maxRecoveryRefreshAttempts) return;
+      }
+    } finally {
+      _recoveryRefreshRunning = false;
+      _recoveryRefreshQueued = false;
+    }
+  }
 
   @override
   Future<int> getSteamPurgeMode() async {
@@ -403,8 +545,17 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
   int _refillKitDetected = -1;
   De1RefillKitSettings _refillKitSetting = De1RefillKitSettings.auto;
   double? _cachedFlowEstimation;
+  int _cachedFlowEstimationGeneration = -1;
   int _flowEstimationEpoch = 0;
+  Object? _sessionOwner;
+  String? _managedFirmwareSessionToken;
+  int _recoveryToken = 0;
+  Object? _recoveryStartOwner;
+  int _recoveredGeneration = -1;
+  int _recoverySequence = 0;
   int? _connectedModelValue;
+
+  bool get _sessionActive => _sessionOwner != null;
 
   @protected
   int get connectedModelValue => _connectedModelValue!;
@@ -412,56 +563,72 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
   @override
   Future<void> onConnect() async {
     initRawStream();
-    await _transport.connect();
-
-    _currentProfile = null;
-    clearEffectiveIdentity();
-
-    if (_info != null) {
-      return;
-    }
-
-    final model = _unpackMMRInt(await _mmrRead(MMRItem.v13Model));
-    _connectedModelValue = model;
-    if (isBengleModelValue(model) && implementation != .bengle) {
-      _log.warning(
-        'Device model $model indicates Bengle hardware; '
-        'continuing in degraded DE1-compatible mode.',
-      );
-    }
-    final ghcInfo = _unpackMMRInt(await _mmrRead(MMRItem.ghcInfo));
-    final serial = _unpackMMRInt(await _mmrRead(MMRItem.serialN));
-    final firmware = _unpackMMRInt(await _mmrRead(MMRItem.cpuFirmwareBuild));
-    _voltage = _unpackMMRInt(await _mmrRead(MMRItem.heaterV));
-    _refillKitDetected = _unpackMMRInt(
-      await _mmrRead(MMRItem.refillKitPresent),
-    );
+    final owner = Object();
+    _sessionOwner = owner;
+    _managedFirmwareSessionToken = const Uuid().v4();
+    _forgetFlowEstimation();
     try {
-      _cachedFlowEstimation = await getFlowEstimation();
-    } catch (e) {
-      _log.warning('Could not read flow calibration on connect: $e');
+      await _transport.connect();
+
+      _currentProfile = null;
+      clearEffectiveIdentity();
+
+      if (_info != null) {
+        if (_sessionActive) await _refreshFlowEstimation();
+        return;
+      }
+
+      final model = _unpackMMRInt(await _mmrRead(MMRItem.v13Model));
+      _connectedModelValue = model;
+      if (isBengleModelValue(model) && implementation != .bengle) {
+        _log.warning(
+          'Device model $model indicates Bengle hardware; '
+          'continuing in degraded DE1-compatible mode.',
+        );
+      }
+      final ghcInfo = _unpackMMRInt(await _mmrRead(MMRItem.ghcInfo));
+      final serial = _unpackMMRInt(await _mmrRead(MMRItem.serialN));
+      final firmware = _unpackMMRInt(await _mmrRead(MMRItem.cpuFirmwareBuild));
+      _voltage = _unpackMMRInt(await _mmrRead(MMRItem.heaterV));
+      _refillKitDetected = _unpackMMRInt(
+        await _mmrRead(MMRItem.refillKitPresent),
+      );
+      if (_sessionActive) await _refreshFlowEstimation();
+
+      _info = MachineInfo(
+        version: "$firmware",
+        model: DecentMachineModel.fromInt(model).name,
+        serialNumber: "$serial",
+        groupHeadControllerPresent: (ghcInfo & 0x04) > 1,
+        extra: {
+          'refillKit': (_refillKitDetected & 0x01) != 0,
+          'voltage': _voltage,
+        },
+      );
+
+      _log.info("Info: ${_info!.toJson()}");
+
+      await _mmrWrite(MMRItem.refillKitPresent, [
+        De1RefillKitSettings.auto.hex,
+      ]);
+      _refillKitSetting = De1RefillKitSettings.auto;
+
+      await enableUserPresenceFeature();
+    } catch (_) {
+      if (identical(_sessionOwner, owner)) {
+        _sessionOwner = null;
+        _managedFirmwareSessionToken = null;
+        _forgetFlowEstimation();
+      }
+      rethrow;
     }
-
-    _info = MachineInfo(
-      version: "$firmware",
-      model: DecentMachineModel.fromInt(model).name,
-      serialNumber: "$serial",
-      groupHeadControllerPresent: (ghcInfo & 0x04) > 1,
-      extra: {
-        'refillKit': (_refillKitDetected & 0x01) != 0,
-        'voltage': _voltage,
-      },
-    );
-
-    _log.info("Info: ${_info!.toJson()}");
-
-    await _mmrWrite(MMRItem.refillKitPresent, [De1RefillKitSettings.auto.hex]);
-    _refillKitSetting = De1RefillKitSettings.auto;
-
-    await enableUserPresenceFeature();
   }
 
-  Future<void> onDisconnect() async {}
+  Future<void> onDisconnect() async {
+    _sessionOwner = null;
+    _managedFirmwareSessionToken = null;
+    _forgetFlowEstimation();
+  }
 
   final StreamController<De1RawMessage> _rawMessageController =
       StreamController.broadcast();
@@ -529,7 +696,10 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
       'applying onestep_cold workaround (1C profile, tank threshold 0 via '
       'profile.tankTemperature)',
     );
-    await setProfile(_onestepColdProfile);
+    await _enqueueProfileUpload(
+      _onestepColdProfile,
+      _ProfileUploadPolicy.maintenance,
+    );
     await Future.delayed(const Duration(seconds: 1));
   }
 
@@ -589,24 +759,37 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
 
   Profile? _currentProfile;
 
+  _ProfileUploadPolicy? _currentProfilePolicy;
+
   Future<void> _profileUploadQueue = Future.value();
 
   @override
-  Future<void> setProfile(Profile profile) {
+  Future<void> setProfile(Profile profile) =>
+      _enqueueProfileUpload(profile, _ProfileUploadPolicy.standard);
+
+  Future<void> _enqueueProfileUpload(
+    Profile profile,
+    _ProfileUploadPolicy policy,
+  ) {
     final upload = _profileUploadQueue.then(
-      (_) => _uploadProfileLocked(profile),
+      (_) => _uploadProfileLocked(profile, policy),
     );
     _profileUploadQueue = upload.catchError((_) {});
     return upload;
   }
 
-  Future<void> _uploadProfileLocked(Profile profile) async {
-    if (_currentProfile == profile) {
+  Future<void> _uploadProfileLocked(
+    Profile profile,
+    _ProfileUploadPolicy policy,
+  ) async {
+    if (_currentProfile == profile && _currentProfilePolicy == policy) {
       return;
     }
     _currentProfile = null;
-    await _sendProfile(profile);
+    _currentProfilePolicy = null;
+    await _sendProfile(profile, policy);
     _currentProfile = profile;
+    _currentProfilePolicy = policy;
     await Future.delayed(ConnectionTimings.profileDownloadGuard);
   }
 
@@ -636,12 +819,29 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
   }
 
   Future<void> _setFlowEstimationLocked(double multiplier) async {
-    final effective =
-        _scaledClampedMMRInt(MMRItem.calFlowEst, multiplier).toDouble() *
-        MMRItem.calFlowEst.readScale;
-    await _writeMMRScaled(MMRItem.calFlowEst, multiplier);
+    final epoch = _flowEstimationEpoch;
+    final rawValue = _scaledClampedMMRInt(MMRItem.calFlowEst, multiplier);
+    final effective = rawValue.toDouble() * MMRItem.calFlowEst.readScale;
+    var dispatchGeneration = -1;
+    var dispatchRecoverySequence = 0;
+    await _firmwareMmrGate.runMmr(() async {
+      dispatchGeneration = _transport.connectionGeneration;
+      dispatchRecoverySequence = _recoverySequence;
+      await _mmrWriteRawPermitted(
+        MMRItem.calFlowEst.address,
+        _packMMRInt(rawValue),
+        label: MMRItem.calFlowEst.name,
+      );
+    });
+    if (epoch != _flowEstimationEpoch) return;
     ++_flowEstimationEpoch;
-    _cachedFlowEstimation = effective;
+    if (dispatchRecoverySequence != _recoverySequence) {
+      await _observeFlowEstimationAutomatically();
+      return;
+    }
+    if (dispatchGeneration == _transport.connectionGeneration) {
+      _rememberFlowEstimation(effective, dispatchGeneration);
+    }
   }
 
   @override
@@ -724,6 +924,37 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
   Future<void> updateFirmware(
     Uint8List fwImage, {
     required void Function(double progress) onProgress,
+  }) => _startFirmwareUpload(fwImage, onProgress);
+
+  @override
+  FirmwareManagedEraseBoundary? get managedFirmwareBoundary {
+    final sessionToken = _managedFirmwareSessionToken;
+    if (sessionToken == null) return null;
+    return FirmwareManagedEraseBoundary(
+      sessionId: sessionToken,
+      connectionGeneration: _transport.connectionGeneration,
+      durableMachineId: _reportedDurableMachineId(),
+    );
+  }
+
+  @override
+  Future<void> updateFirmwareManaged(
+    Uint8List fwImage, {
+    required void Function(double progress) onProgress,
+    required FirmwareManagedPreEraseGuard guard,
+  }) {
+    if (managedFirmwareBoundary == null) {
+      throw StateError(
+        'updateFirmwareManaged requires an active transport session',
+      );
+    }
+    return _startFirmwareUpload(fwImage, onProgress, managedEraseGuard: guard);
+  }
+
+  Future<void> _startFirmwareUpload(
+    Uint8List fwImage,
+    void Function(double progress) onProgress, {
+    FirmwareManagedPreEraseGuard? managedEraseGuard,
   }) {
     if (_firmwareUpdateState != FirmwareUpdateState.idle) {
       throw FirmwareUpdateInProgressException();
@@ -731,12 +962,29 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
     _firmwareUpdateState = FirmwareUpdateState.erasing;
     final token = _FirmwareCancellationToken();
     _fwCancelToken = token;
-    return _updateFirmware(fwImage, onProgress, token).whenComplete(() {
+    return _updateFirmware(
+      fwImage,
+      onProgress,
+      token,
+      managedEraseGuard,
+    ).whenComplete(() {
       if (identical(_fwCancelToken, token)) {
         _fwCancelToken = null;
         _firmwareUpdateState = FirmwareUpdateState.idle;
       }
     });
+  }
+
+  /// The exact durable identity the machine itself reported, or null when it
+  /// reported no identity.
+  ///
+  /// The reported value is kept verbatim: only the exact absent sentinel means
+  /// absent, so normalizing a positive identity here cannot turn a real
+  /// mismatch into a match.
+  String? _reportedDurableMachineId() {
+    final reported = rawMachineInfo.serialNumber;
+    if (reported.isEmpty || reported == '0') return null;
+    return reported;
   }
 
   @override
@@ -871,6 +1119,13 @@ class UnifiedDe1 implements De1Interface, CanonicalDeviceIdentity {
       'lands with capability impl',
     );
   }
+
+  /// Fresh read of one memory-mapped word the machine itself reports.
+  ///
+  /// This is the seam for identity and installed-readback evidence that must
+  /// not come from the identity cached at connect time. It reads the machine and
+  /// caches nothing.
+  Future<int> readReportedWord(MmrAddress addr) => readMmrInt(addr);
 
   @protected
   Future<int> readMmrInt(MmrAddress addr) async {
