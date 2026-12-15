@@ -52,7 +52,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      issues: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -242,70 +241,49 @@ jobs:
             }
 
       # -----------------------------------------------------------------------
-      # 补丁失效时创建 Issue 告警
+      # 补丁失效时告警
+      #
+      # 原先用 github-script 开 Issue。本 fork 未启用 Issues，那一步必失败
+      # （HttpError: Issues has been disabled in this repository），
+      # 于是告警本身成了报错源。改为写进 job summary 并让 job 失败：
+      # 失败会亮红叉、发通知，人点进来就能看到下面的适配指引。
       # -----------------------------------------------------------------------
       - name: 补丁失效告警
         if: steps.check.outputs.new == 'true' && steps.verify.outputs.ok != 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const latest = '${{ steps.check.outputs.latest }}';
-            const title = `补丁失效：上游 ${latest} 需要人工适配`;
+        run: |
+          LATEST="${{ steps.check.outputs.latest }}"
+          {
+            echo "## 补丁失效：上游 ${LATEST} 需要人工适配"
+            echo ""
+            echo "上游发布了 **${LATEST}**，但 \`patch-android11.sh\` 无法应用于新代码。"
+            echo ""
+            echo "### 需要做什么"
+            echo ""
+            echo "1. 跑一次 DRY RUN，看哪一处定位失败："
+            echo '   ```bash'
+            echo "   DRY_RUN=1 ./patch-android11.sh ."
+            echo '   ```'
+            echo "   失败项会打印「期望找到」的代码块，拿去和上游源码对比。"
+            echo ""
+            echo "2. 定位新的代码位置："
+            echo '   ```bash'
+            echo "   grep -n 'sdkInt' lib/src/app.dart"
+            echo "   grep -n 'degradedAndroid' lib/src/app.dart"
+            echo '   ```'
+            echo ""
+            echo "3. 修改 \`patch-android11.sh\` 中对应的 old/new 字符串。"
+            echo "   若上游只是改了同一行的写法，用 \`apply_patch_any\` 同时列出新旧几种候选。"
+            echo ""
+            echo "4. 验证通过后推送分支，再手动触发 Sync Upstream 完成发布。"
+            echo ""
+            echo "### 可能的情况"
+            echo ""
+            echo "如果上游已经把版本门槛从 \`sdkInt < 31\` 改成 \`< 29\`，"
+            echo "说明**官方已支持 Android 11**，本项目可以退休了。"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-            // 避免重复开 issue
-            const { data: issues } = await github.rest.issues.listForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              labels: 'patch-broken'
-            });
-            if (issues.some(i => i.title === title)) {
-              console.log('已有相同 issue，跳过');
-              return;
-            }
-
-            await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title,
-              labels: ['patch-broken'],
-              body: `上游发布了 **${latest}**，但 \`patch-android11.sh\` 无法应用于新代码。
-
-              ## 需要做什么
-
-              1. 本地检出该版本：
-                 \`\`\`bash
-                 git fetch upstream --tags
-                 git checkout -b fix-${latest} upstream/${latest}
-                 \`\`\`
-
-              2. 运行补丁看哪一处失败：
-                 \`\`\`bash
-                 DRY_RUN=1 ./patch-android11.sh .
-                 \`\`\`
-
-              3. 定位新的代码位置：
-                 \`\`\`bash
-                 grep -n 'sdkInt' lib/src/app.dart
-                 grep -n 'degradedAndroid' lib/src/app.dart
-                 \`\`\`
-
-              4. 修改 \`patch-android11.sh\` 中对应的 old/new 字符串
-
-              5. 验证通过后推送：
-                 \`\`\`bash
-                 ./patch-android11.sh .
-                 git add -A && git commit -m "fix: 适配 ${latest}"
-                 git push origin fix-${latest}
-                 \`\`\`
-
-              6. 手动触发 Sync Upstream workflow 完成发布
-
-              ## 可能的情况
-
-              如果上游已经把版本门槛从 \`sdkInt < 31\` 改成 \`< 29\`，
-              说明**官方已支持 Android 11**，本项目可以退休了。`
-            });
+          echo "::error::补丁失效：上游 ${LATEST} 需要人工适配，详见 job summary"
+          exit 1
 
       - name: 汇总
         run: |
