@@ -52,6 +52,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # 调用 workflow_dispatch API 触发构建需要 actions: write。
+      # 少了这一条，dispatch 请求返回 403，且 curl 静默失败。
+      actions: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -230,15 +233,30 @@ jobs:
           # -------------------------------------------------------------------
           echo "触发 Android 11 Build & Release（dispatch，tag=$LATEST）"
 
-          curl -sS -X POST \
+          # 去掉管道和 -s，让 curl 自己暴露失败：
+          # 原来写成 `curl ... | tail -2 || { warning }`，管道的退出码取自 tail，
+          # curl 的 403 被吞掉，`||` 分支永不执行，失败完全无声。
+          HTTP_CODE=$(curl -sS -o /tmp/dispatch.out -w '%{http_code}' -X POST \
             -H "Authorization: Bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/android11-release.yml/dispatches" \
-            -d "{\"ref\":\"android11\",\"inputs\":{\"tag\":\"${LATEST}\"}}" \
-            -w '  HTTP %{http_code}\n' | tail -2 || {
-              echo "::warning::dispatch 调用失败，请手动触发 Android 11 Build & Release"
-            }
+            -d "{\"ref\":\"android11\",\"inputs\":{\"tag\":\"${LATEST}\"}}") || HTTP_CODE="curl-failed"
+
+          echo "dispatch HTTP $HTTP_CODE"
+          case "$HTTP_CODE" in
+            204) echo "✓ 已触发 Android 11 Build & Release" ;;
+            *)
+              echo "::error::dispatch 失败（HTTP $HTTP_CODE）"
+              cat /tmp/dispatch.out 2>/dev/null || true
+              echo ""
+              echo "常见原因："
+              echo "  401/403 — permissions 缺少 actions: write，或 token 无 repo 权限"
+              echo "  404     — workflow 文件名不对，或它不在仓库默认分支上"
+              echo "  422     — inputs 与 workflow_dispatch 声明不符"
+              exit 1
+              ;;
+          esac
 
       # -----------------------------------------------------------------------
       # 补丁失效时告警
